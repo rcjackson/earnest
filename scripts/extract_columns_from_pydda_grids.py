@@ -3,7 +3,9 @@ import xarray as xr
 import sys
 import os
 import numpy as np
-    
+   
+from distributed import Client, LocalCluster
+
 sites = ["bloc", "nant", "rhod", "caco"]
 
 def extract_column(ds: xr.Dataset, target_lat: float, target_lon: float, site_name: str, variables: list):
@@ -104,7 +106,7 @@ def parse_args():
       return argparser.parse_args()
 
 if __name__ == "__main__":
-   main()
+    main()
    
 
 

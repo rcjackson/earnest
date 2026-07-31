@@ -235,7 +235,7 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
           f"(valid ~{hrrr_valid_time.strftime('%H:%M')} UTC)")
     H = Herbie(hrrr_run_time.strftime('%Y-%m-%d %H:%M'), model="hrrr", product="prs", fxx=args.fxx)
     H.download()
-    
+      
     grid_kbox = pydda.constraints.add_hrrr_constraint_to_grid(grid_kbox, H.grib)
     u_mean = grid_kbox["U_hrrr"].mean(dim=("y", "x"))   # -> (time, z)
     v_mean = grid_kbox["V_hrrr"].mean(dim=("y", "x"))
