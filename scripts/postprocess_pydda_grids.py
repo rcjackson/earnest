@@ -127,10 +127,10 @@ def merge_max_reflectivity(processed_grids):
     """
     merged = processed_grids[0].copy()
     attrs = processed_grids[0]['reflectivity'].attrs
-    refl_stack = xr.concat([g['reflectivity'] for g in processed_grids],
-                           dim='_grid')
-    merged['reflectivity'] = refl_stack.max(dim='_grid', skipna=True)
-    merged['reflectivity'].attrs = attrs
+    refl_stack = np.fmax(processed_grids[0]['reflectivity'].values,
+            processed_grids[1]['reflectivity'].values)
+    dims = processed_grids[0]['reflectivity'].dims
+    merged['reflectivity'] = xr.DataArray(refl_stack, dims=dims, attrs=attrs)
     return merged
 
 
@@ -466,6 +466,7 @@ if __name__ == '__main__':
             raw_grids = []
             for idx in (0, 1):
                 with xr.open_dataset(idx_map[idx]) as ds:
+                    print(f"Opening {idx_map[idx]}")
                     raw_grids.append(ds.load())
             processed_grids = [postprocess_grid(ds, sigma=args.sigma)
                                for ds in raw_grids]
