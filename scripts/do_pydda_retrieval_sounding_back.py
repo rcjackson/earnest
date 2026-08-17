@@ -93,6 +93,29 @@ def find_sounding_file(sounding_dir, target_time):
     return best_file if best_file else files[0]
 
 
+def rotate_hrrr_winds_to_earth_relative(grid, u_name="U_hrrr", v_name="V_hrrr",
+                                        center_lon=-97.5, true_lat=38.5):
+    """HRRR (and other WRF-ARW) u/v output is grid-relative — relative to
+    the Lambert Conformal Conic grid's x/y axes, not true north/east.
+    Rotate to earth-relative components using the standard WRF/NCL uvmet
+    transform, based on HRRR's native grid definition (Lov=-97.5 deg,
+    Latin1=Latin2=38.5 deg -> cone constant = sin(38.5 deg))."""
+    cone = np.sin(np.deg2rad(true_lat))
+    dlon = grid["point_longitude"] - center_lon
+    dlon = xr.where(dlon > 180, dlon - 360, dlon)
+    dlon = xr.where(dlon < -180, dlon + 360, dlon)
+    alpha = np.deg2rad(dlon) * cone
+
+    u_grid = grid[u_name]
+    v_grid = grid[v_name]
+    u_attrs, v_attrs = u_grid.attrs, v_grid.attrs
+    grid[u_name] = v_grid * np.sin(alpha) + u_grid * np.cos(alpha)
+    grid[v_name] = v_grid * np.cos(alpha) - u_grid * np.sin(alpha)
+    grid[u_name].attrs.update(u_attrs)
+    grid[v_name].attrs.update(v_attrs)
+    return grid
+
+
 def make_grid(radar, origin_latitude, origin_longitude, origin_altitude,
               grid_z_range, grid_y_range, grid_x_range, grid_spec):
     gatefilter = pyart.filters.GateFilter(radar)
@@ -237,6 +260,7 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
     H.download()
       
     grid_kbox = pydda.constraints.add_hrrr_constraint_to_grid(grid_kbox, H.grib)
+    grid_kbox = rotate_hrrr_winds_to_earth_relative(grid_kbox)
     u_mean = grid_kbox["U_hrrr"].mean(dim=("y", "x"))   # -> (time, z)
     v_mean = grid_kbox["V_hrrr"].mean(dim=("y", "x"))
 
