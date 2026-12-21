@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from dask.distributed import Client, progress, LocalCluster
 from herbie import Herbie
 from scipy.signal import convolve2d
+from dealias_selection import DealiasTable, METHOD_FIELDS
 
 out_dir = '/lcrc/group/earthscience/rjackson/Earnest/wind_product/%s/' % sys.argv[1]
 quicklook_dir = '/lcrc/group/earthscience/rjackson/Earnest/wind_quicklooks/%s/' % sys.argv[1]
@@ -29,7 +30,14 @@ grid_list = sorted(glob.glob(grid_dir + '*.nc'))
 
 radar = sys.argv[1]
 
-if radar == "KDVN":
+# Optional 3rd argument: dealiasing QC CSV (radar,timestamp,best,...). When given it
+# decides region-based vs UNRAVEL per scan ("either" -> unravel). When omitted, the
+# per-radar Google Sheets below are used as before.
+dealias_table = DealiasTable(sys.argv[3]) if len(sys.argv) > 3 else None
+
+if dealias_table is not None:
+    dealias_df = None
+elif radar == "KDVN":
     dealias_df = pd.read_csv('https://docs.google.com/spreadsheets/d/e/2PACX-1vSFQw2jhMuftHYxVat_VphwwOqDEPsNnvQJ30wyyX13TsYgcx6671oY6EwVId8o7ay1t-GWmO7oY5lL/pub?output=csv')
 elif radar == "KARX":
     dealias_df = pd.read_csv('https://docs.google.com/spreadsheets/d/e/2PACX-1vQLSMnks5De3ZXzfBTavGUgw6V4SRuLbdYwT-XmRLJwEwW3EAymHYpqIZV9FRGEdZe9qcNqjaU-HfR2/pub?output=csv')
@@ -45,10 +53,18 @@ elif radar == "KLOT":
 def process_file(grid):
     import pydda
     base, name = os.path.split(grid)
-    dealias_df_name = dealias_df[dealias_df["File"] == name]
     print(name)
-    if len(dealias_df_name["Algorithm"].values) == 0:
+    if dealias_table is not None:
+        method, label = dealias_table.choose(name)
+        print("dealias label: %s -> %s" % (label, method))
+    else:
+        dealias_df_name = dealias_df[dealias_df["File"] == name]
+        if len(dealias_df_name["Algorithm"].values) == 0:
+            return
+        method = {'r': 'region', 'u': 'unravel'}.get(dealias_df_name["Algorithm"].iloc[0])
+    if method is None:  # no usable dealiasing for this scan
         return
+    vname = METHOD_FIELDS[method]
     wind_grid = pydda.io.read_grid(grid)
     time_str = wind_grid['time'].attrs["units"].split(" ")[-1]
     print(time_str)
@@ -90,14 +106,6 @@ def process_file(grid):
 #    iem_obs_ds = xr.concat(iem_obs_ds_list, dim='station')
 #    out_iem_name = os.path.join(grid_dir, name + '.iem.nc')
 #    iem_obs_ds.to_netcdf()
-#    print(dealias_df_name["Algorithm"].iloc[0])
-    if dealias_df_name["Algorithm"].iloc[0] == 'r':
-        vname = 'corrected_velocity_region_based'
-    elif dealias_df_name["Algorithm"].iloc[0] == 'u':
-        vname = 'corrected_velocity_unravel'
-    else:
-        wind_grid.close()
-        return
     prev_spd = np.zeros_like(wind_grid["u"].values)
     cur_spd = np.sqrt(wind_grid["u"]**2 + wind_grid["v"]**2).values
     diff_speed = np.sqrt(

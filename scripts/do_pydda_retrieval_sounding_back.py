@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 
 from scipy.ndimage import gaussian_filter
 from herbie import Herbie
+from dealias_selection import DealiasTable, METHOD_FIELDS
 
 grid_out_path = '/projects/storm/rjackson/wfip3/multidoppler_grids/grids'
 quicklook_out_path = '/projects/storm/rjackson/wfip3/multidoppler_grids/quicklooks'
@@ -138,6 +139,22 @@ def make_grid(radar, origin_latitude, origin_longitude, origin_altitude,
     return g
 
 
+class SkipTimeStep(Exception):
+    """Raised when the dealias CSV says a radar has no usable dealiasing."""
+
+
+def select_dealiasing(args, grid, radar_file):
+    """Add a unified 'corrected_velocity' field to `grid` from the method the dealias
+    CSV picks for this scan. Returns the method name ('region'/'unravel')."""
+    method, label = args.dealias_table.choose(radar_file)
+    name = os.path.basename(radar_file)
+    if method is None:
+        raise SkipTimeStep(f"{name}: dealias label {label!r}, no usable dealiasing")
+    print(f"  {name}: dealias label {label!r} -> {method}")
+    grid["corrected_velocity"] = grid[METHOD_FIELDS[method]]
+    return method
+
+
 def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_range, grid_spec, tdwr=False):
     print(f"\n{'=' * 60}")
     print(f"Processing: {target_time.strftime('%Y-%m-%d %H:%M UTC')}")
@@ -181,6 +198,22 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
     if tdwr:
         grid_tbos = pydda.io.read_from_pyart_grid(grid_tbos)
 
+    # --- Which dealiasing algorithm for each radar ---
+    # pydda takes one vel_name for all grids, so with a dealias CSV each grid gets a
+    # 'corrected_velocity' field copied from its own chosen method.
+    # Without a CSV the original behaviour is kept (weights from UNRAVEL, retrieval
+    # on region-based).
+    dealias_methods = {}
+    if args.dealias_table is not None:
+        dealias_methods["KBOX"] = select_dealiasing(args, grid_kbox, kbox_file)
+        dealias_methods["KOKX"] = select_dealiasing(args, grid_kokx, kokx_file)
+        if tdwr:
+            dealias_methods["TBOS"] = select_dealiasing(args, grid_tbos, tbos_file)
+        weight_field = vel_name = "corrected_velocity"
+    else:
+        weight_field = "corrected_velocity_unravel"
+        vel_name = "corrected_velocity_region_based"
+
     # --- BCA observation weights --- (Base on 2 nexrads, even if we have TDWR)
     bca0 = pydda.retrieval.get_bca(grid_kbox, grid_kokx)
     bca0 = np.tile(bca0, (grid_kbox.sizes["z"], 1, 1))
@@ -189,16 +222,16 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
     both_covered = np.logical_and(
         in_lobes,
         np.logical_and(
-            np.isfinite(grid_kbox["corrected_velocity_unravel"].values).squeeze(),
-            np.isfinite(grid_kokx["corrected_velocity_unravel"].values).squeeze()))
+            np.isfinite(grid_kbox[weight_field].values).squeeze(),
+            np.isfinite(grid_kokx[weight_field].values).squeeze()))
 
     weights_kbox = np.isfinite(
-            grid_kbox["corrected_velocity_unravel"].values).squeeze().astype(float)
+            grid_kbox[weight_field].values).squeeze().astype(float)
     weights_kokx = np.isfinite(
-            grid_kokx["corrected_velocity_unravel"].values).squeeze().astype(float)
+            grid_kokx[weight_field].values).squeeze().astype(float)
     if tdwr:
         weights_tbos = np.isfinite(
-            grid_tbos["corrected_velocity_unravel"].values).squeeze().astype(float)
+            grid_tbos[weight_field].values).squeeze().astype(float)
         weights_tbos += both_covered.astype(float)
         weights_tbos = weights_tbos / weights_tbos.max()
         weights_tbos[~np.isfinite(weights_tbos)] = 0
@@ -288,7 +321,7 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
     while iterations < args.max_iterations:
         grids, parameters = pydda.retrieval.get_dd_wind_field(
             grids,
-            vel_name='corrected_velocity_region_based',
+            vel_name=vel_name,
             Co=args.Co, Cm=args.Cm, engine="jax", mask_outside_opt=False,
             u_back=u_wind, v_back=v_wind, z_back=z, frz=args.melting,
             model_fields=["hrrr"], 
@@ -298,7 +331,7 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
         iterations += args.filter_iterations
         grids, parameters = pydda.retrieval.get_dd_wind_field(
             grids,
-            vel_name='corrected_velocity_region_based',
+            vel_name=vel_name,
             Co=args.Co, Cm=args.Cm, engine="jax", mask_outside_opt=False,
             u_back=u_wind, v_back=v_wind, z_back=z, frz=args.melting,
             model_fields=["hrrr"],
@@ -321,6 +354,8 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
         "hrrr_fxx": args.fxx,
         "no_sounding": int(args.no_sounding),
     }
+    for radar_name, method in dealias_methods.items():
+        retrieval_attrs[f"dealias_method_{radar_name}"] = method
 
     # --- Save grids ---
     for i, g in enumerate(grids):
@@ -434,6 +469,15 @@ if __name__ == "__main__":
     parser.add_argument('--melting', type=float, default=500.,
             help="Melting layer height")
 
+    # Dealiasing selection
+    parser.add_argument('--dealias_csv', type=str, default=None,
+                        help='Dealiasing QC CSV (columns radar,timestamp,best). Chooses '
+                             'region-based vs UNRAVEL per radar scan; "either" -> unravel, '
+                             '"uncertain"/"none"/"neither"/"no_data" -> skip the time step. '
+                             'Default: unset (original behaviour).')
+    parser.add_argument('--dealias_missing', choices=['unravel', 'skip'], default='unravel',
+                        help='Scans absent from --dealias_csv: use unravel (default) or skip')
+
     # TDWR
     parser.add_argument('--tdwr', action="store_true",
             help="Set to enable TBOS in retrieval")
@@ -444,6 +488,8 @@ if __name__ == "__main__":
                         help=f'Output directory for quicklook plots (default: {quicklook_out_path})')
 
     args = parser.parse_args()
+    args.dealias_table = (DealiasTable(args.dealias_csv, missing=args.dealias_missing)
+                          if args.dealias_csv else None)
 
     os.makedirs(args.output_dir, exist_ok=True)
     os.makedirs(args.quicklook_dir, exist_ok=True)
@@ -478,7 +524,7 @@ if __name__ == "__main__":
         try:
             process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_range, grid_spec,
                     args.tdwr)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, SkipTimeStep) as e:
             print(f"SKIP — {e}")
             failed.append((target_time, str(e)))
         #except Exception as e:
