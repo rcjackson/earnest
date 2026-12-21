@@ -56,10 +56,10 @@ def main():
         os.makedirs(args.out_data_dir)
     grid_path = os.path.join(args.root_data_dir, f"grids_{args.experiment_name}")
     print(f"Grid path: {grid_path}")
-    multidoppler_ds = xr.open_mfdataset(os.path.join(grid_path, f"*{args.date}*_0.nc"))
+    multidoppler_ds = xr.open_mfdataset(os.path.join(grid_path, f"*{args.date}*.nc"))
     columns = []
     for s in sites:
-        windprof_column_name = os.path.join('/projects/storm/rjackson/wfip3/windprof',
+        windprof_column_name = os.path.join('/projects/oracle/rjackson/wfip3/windprof',
         f"{s}.windprof.z01.c1.{args.date}.000000.nc")
         windprof_column = xr.open_dataset(windprof_column_name)
         site_lat = windprof_column.attrs["latitude"]
@@ -101,7 +101,7 @@ def parse_args():
               "--out_data_dir",
               type=str,
               required=False,
-              default="/projects/storm/rjackson/wfip3/multidoppler_columns")
+              default="/projects/oracle/rjackson/wfip3/multidoppler_columns")
 
       return argparser.parse_args()
 

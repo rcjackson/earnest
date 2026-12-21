@@ -37,6 +37,9 @@ import xarray as xr
 DEFAULT_BCA_MIN = 55.0
 DEFAULT_BCA_MAX = 125.0
 DEFAULT_MASK_VARS = ["w"]
+DEFAULT_UV_BCA_MIN = 0
+DEFAULT_UV_BCA_MAX = 150
+DEFAULT_REFL_MIN = -10
 # KOKX (Upton, NY), the second radar in this KBOX-centered dual-Doppler
 # synthesis; not present in the grid files' own metadata.
 DEFAULT_RADAR2_LAT = 40.86553
@@ -44,6 +47,10 @@ DEFAULT_RADAR2_LON = -72.86412
 # Py-ART's default sphere radius for its azimuthal-equidistant grid
 # projection; used only if a file's projection metadata omits it.
 DEFAULT_EARTH_RADIUS_M = 6370997.0
+DEFAULT_XMIN = -300000.
+DEFAULT_XMAX = 200000.
+DEFAULT_YMIN = -300000.
+DEFAULT_YMAX = 200000.
 
 
 def get_projection_params(ds):
@@ -103,8 +110,20 @@ def process_file(path, out_path, bca_min, bca_max, mask_vars, radar2_lat, radar2
 
     n_before = {name: int((~np.isnan(ds[name].values)).sum()) for name in mask_vars if name in ds}
     ds = apply_mask(ds, bca, bca_min, bca_max, mask_vars)
+    # Filter u, v, spd in regions > 150 bc
+    ds = apply_mask(ds, bca, DEFAULT_UV_BCA_MIN, DEFAULT_UV_BCA_MAX, "u")
+    ds = apply_mask(ds, bca, DEFAULT_UV_BCA_MIN, DEFAULT_UV_BCA_MAX, "v")
+    ds = apply_mask(ds, bca, DEFAULT_UV_BCA_MIN, DEFAULT_UV_BCA_MAX, "spd")
+    ds = apply_mask(ds, bca, DEFAULT_UV_BCA_MIN, DEFAULT_UV_BCA_MAX, "dir")
     n_after = {name: int((~np.isnan(ds[name].values)).sum()) for name in mask_vars if name in ds}
-
+    print("Applying reflectivity mask")
+    refl_mask = ds["reflectivity"] > DEFAULT_REFL_MIN
+    for output_vars in ["u", "v", "w", "spd", "dir"]:
+        print("Applying reflectivity mask")
+        ds[output_vars] = ds[output_vars].where(refl_mask)
+    print("Cropping grid.")
+    ds = ds.sel(x=slice(DEFAULT_XMIN, DEFAULT_XMAX))
+    ds = ds.sel(y=slice(DEFAULT_YMIN, DEFAULT_YMAX))
     encoding = {name: {"zlib": True, "complevel": 4} for name in ds.data_vars}
     ds.to_netcdf(out_path, encoding=encoding)
     ds.close()

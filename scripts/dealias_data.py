@@ -12,16 +12,17 @@ from distributed import Client, wait, LocalCluster
 from scipy.spatial import KDTree
 from scipy.signal import medfilt
 
+os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
 radar = sys.argv[1]
 date = sys.argv[2]
 filter_size = int(sys.argv[3])
 
 out_plot_path = os.path.join(
-    f'/projects/storm/rjackson/wfip3/nexrad/velocity_quicklooks/filter{filter_size}x{filter_size}/', radar)
+    f'/projects/oracle/rjackson/wfip3/nexrad/velocity_quicklooks/filter{filter_size}x{filter_size}/', radar)
 rad_path = os.path.join(
-    '/projects/storm/rjackson/wfip3/cfradial/', radar)
+    '/projects/oracle/rjackson/wfip3/cfradial/', radar)
 out_proc_path = os.path.join(
-    f'/projects/storm/rjackson/wfip3/nexrad/nexrad_dealiased/filter{filter_size}x{filter_size}/', radar)
+    f'/projects/oracle/rjackson/wfip3/nexrad/nexrad_dealiased/filter{filter_size}x{filter_size}/', radar)
 
 if not os.path.exists(out_proc_path):
     os.makedirs(out_proc_path)

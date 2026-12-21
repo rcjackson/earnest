@@ -13,9 +13,9 @@ from scipy.spatial import KDTree
 radar = sys.argv[2]
 date = sys.argv[1]
 rad_path = os.path.join(
-    '/projects/storm/rjackson/wfip3/nexrad/', radar)
+    '/projects/oracle/rjackson/wfip3/nexrad/', radar)
 out_proc_path = os.path.join(
-    '/projects/storm/rjackson/wfip3/cfradial/', radar)
+    '/projects/oracle/rjackson/wfip3/cfradial/', radar)
 
 if not os.path.exists(out_proc_path):
     os.makedirs(out_proc_path)

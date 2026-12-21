@@ -20,11 +20,11 @@ from scipy.ndimage import gaussian_filter
 from herbie import Herbie
 from dealias_selection import DealiasTable, METHOD_FIELDS
 
-grid_out_path = '/projects/storm/rjackson/wfip3/multidoppler_grids/grids'
-quicklook_out_path = '/projects/storm/rjackson/wfip3/multidoppler_grids/quicklooks'
-kbox_dir_default = '/projects/storm/rjackson/wfip3/nexrad/nexrad_dealiased/filter0x0/KBOX'
-kokx_dir_default = '/projects/storm/rjackson/wfip3/nexrad/nexrad_dealiased/filter0x0/KOKX'
-sounding_dir_default = '/projects/storm/rjackson/wfip3/soundings'
+grid_out_path = '/projects/oracle/rjackson/wfip3/multidoppler_grids/grids'
+quicklook_out_path = '/projects/oracle/rjackson/wfip3/multidoppler_grids/quicklooks'
+kbox_dir_default = '/projects/oracle/rjackson/wfip3/nexrad/nexrad_dealiased/filter0x0/KBOX'
+kokx_dir_default = '/projects/oracle/rjackson/wfip3/nexrad/nexrad_dealiased/filter0x0/KOKX'
+sounding_dir_default = '/projects/oracle/rjackson/wfip3/soundings'
 
 
 def calculate_grid_points(grid_limits, resolution):
@@ -338,7 +338,7 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
             Cmod=args.Cb, tolerance=args.tolerance, 
             max_iterations=(args.max_iterations-args.filter_iterations),
             Cx=args.Cx, Cy=args.Cy, Cz=args.Cz, low_pass_filter=False,
-            weights_obs=weights, weights_bg=bg_weights)
+            weights_obs=weights, weights_bg=bg_weights, upper_bc=2)
 
     grids[0]["spd"] = np.sqrt(grids[0]["u"] ** 2 + grids[0]["v"] ** 2)
     grids[0]["spd"].attrs["long_name"] = "Wind speed"
@@ -507,9 +507,9 @@ if __name__ == "__main__":
           f"(every {args.time_step} min, HRRR fxx={args.fxx})")
 
     # Grid geometry (constant across all time steps)
-    grid_z_range = (0., 15000)
-    grid_x_range = (-300000., 300000.)
-    grid_y_range = (-300000., 300000.)
+    grid_z_range = (0., 10000)
+    grid_x_range = (-300000., 200000.)
+    grid_y_range = (-300000., 200000.)
     grid_resolution_h = 1000.
     grid_resolution_v = 500.
     grid_spec = (
