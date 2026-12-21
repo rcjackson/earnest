@@ -11,6 +11,7 @@ import os
 import glob
 import matplotlib
 import pickle
+import itertools
 from datetime import datetime, timedelta
 
 matplotlib.use('Agg')
@@ -22,9 +23,25 @@ from dealias_selection import DealiasTable, METHOD_FIELDS
 
 grid_out_path = '/projects/oracle/rjackson/wfip3/multidoppler_grids/grids'
 quicklook_out_path = '/projects/oracle/rjackson/wfip3/multidoppler_grids/quicklooks'
-kbox_dir_default = '/projects/oracle/rjackson/wfip3/nexrad/nexrad_dealiased/filter0x0/KBOX'
-kokx_dir_default = '/projects/oracle/rjackson/wfip3/nexrad/nexrad_dealiased/filter0x0/KOKX'
+radar_dir_template_default = '/projects/oracle/rjackson/wfip3/nexrad/nexrad_dealiased/filter0x0/{radar}'
 sounding_dir_default = '/projects/oracle/rjackson/wfip3/soundings'
+
+# Grid presets (--grid_config). Ranges are in metres; the x/y ranges are relative to the
+# grid origin. origin=None puts the origin at the first radar in --radars.
+GRID_CONFIGS = {
+    # WFIP3 grid: 500 km wide (-300 to +200 km), 0-10 km, 1 km horizontal / 500 m vertical,
+    # relative to the first radar (KBOX by default)
+    'wfip3': dict(
+        z_range=(0., 10000.), y_range=(-300000., 200000.), x_range=(-300000., 200000.),
+        res_h=1000., res_v=500., origin=None,
+        plot_levels=(1, 2, 5), plot_labels=('0.5 km', '1 km', '3 km')),
+    # ARM SGP Central Facility (C1): 300 km wide, 1 km horizontal / 250 m vertical
+    # origin = (latitude, longitude, altitude m MSL), C1 = 36 36'18"N 97 29'6"W, ~320 m
+    'sgp_c1': dict(
+        z_range=(0., 15000.), y_range=(-150000., 150000.), x_range=(-150000., 150000.),
+        res_h=1000., res_v=250., origin=(36.605, -97.485, 320.),
+        plot_levels=(2, 4, 12), plot_labels=('0.5 km', '1 km', '3 km')),
+}
 
 
 def calculate_grid_points(grid_limits, resolution):
@@ -68,10 +85,10 @@ def find_nearest_radar_file(radar_dir, radar_name, target_time, tolerance_minute
     return best_file
 
 
-def find_sounding_file(sounding_dir, target_time):
+def find_sounding_file(sounding_dir, target_time, prefix='okx_sounding'):
     """Return the sounding CSV closest in time for the target date."""
     date_str = target_time.strftime('%Y%m%d')
-    pattern = os.path.join(sounding_dir, f'okx_sounding_{date_str}*.csv')
+    pattern = os.path.join(sounding_dir, f'{prefix}_{date_str}*.csv')
     files = sorted(glob.glob(pattern))
     if not files:
         raise FileNotFoundError(
@@ -140,63 +157,104 @@ def make_grid(radar, origin_latitude, origin_longitude, origin_altitude,
 
 
 class SkipTimeStep(Exception):
-    """Raised when the dealias CSV says a radar has no usable dealiasing."""
+    """Raised when a time step can't be processed (too few radars, no usable dealiasing)."""
 
 
-def select_dealiasing(args, grid, radar_file):
-    """Add a unified 'corrected_velocity' field to `grid` from the method the dealias
-    CSV picks for this scan. Returns the method name ('region'/'unravel')."""
+def choose_dealiasing(args, radar_file):
+    """Dealiasing method ('region'/'unravel') the dealias CSV picks for this scan, or None
+    when no CSV is in use. Raises SkipTimeStep if the CSV says it has no usable dealiasing."""
+    if args.dealias_table is None:
+        return None
     method, label = args.dealias_table.choose(radar_file)
     name = os.path.basename(radar_file)
     if method is None:
         raise SkipTimeStep(f"{name}: dealias label {label!r}, no usable dealiasing")
     print(f"  {name}: dealias label {label!r} -> {method}")
-    grid["corrected_velocity"] = grid[METHOD_FIELDS[method]]
     return method
 
 
-def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_range, grid_spec, tdwr=False):
+def build_weights(grids, radars, weight_field, get_bca, args, bca=30):
+    """Observation weights for each radar grid.
+
+    Each radar is weighted by where it has data, boosted where at least two radars see
+    the same point with a beam-crossing angle between `bca` and 180-`bca` degrees.
+    Points close to every baseline (angle > 180-bca) are zeroed. The crossing geometry
+    comes from the NEXRADs only (radar ids starting with 'T' are TDWRs) when there are at
+    least two of them, otherwise from all radars. Radars in args.phaze_radars have their
+    130-150 km "purple haze" ring down-weighted."""
+    valid = [np.isfinite(g[weight_field].values).squeeze() for g in grids]
+    weights = [v.astype(float) for v in valid]
+    nz = grids[0].sizes["z"]
+    geom = [i for i, r in enumerate(radars) if not r.startswith('T')]
+    if len(geom) < 2:
+        geom = list(range(len(radars)))
+    both_covered = np.zeros(valid[0].shape, dtype=bool)
+    near_baseline = None
+    for i, j in itertools.combinations(geom, 2):
+        bca0 = np.tile(get_bca(grids[i], grids[j]), (nz, 1, 1))
+        in_lobes = np.logical_and(bca0 >= np.deg2rad(bca), bca0 <= np.deg2rad(180 - bca))
+        both_covered |= np.logical_and(in_lobes, np.logical_and(valid[i], valid[j]))
+        close = bca0 > np.deg2rad(180 - bca)
+        near_baseline = close if near_baseline is None else np.logical_and(near_baseline, close)
+
+    for k, w in enumerate(weights):
+        w += both_covered.astype(float)
+        weights[k] = w / w.max()
+        weights[k][~np.isfinite(weights[k])] = 0
+        # No radar data from baseline
+        if near_baseline is not None:
+            weights[k][near_baseline] = 0
+
+    # Lower importance of winds in the purple haze ring (130-150 km)
+    for k, r in enumerate(radars):
+        if r in args.phaze_radars:
+            dist = np.sqrt(grids[k].point_x ** 2 + grids[k].point_y ** 2).values.squeeze()
+            ring = np.logical_and(dist > args.phaze_min, dist < args.phaze_max)
+            weights[k][ring] /= args.phaze_factor
+    return weights
+
+
+def process_time_step(target_time, args, config, grid_spec):
     print(f"\n{'=' * 60}")
     print(f"Processing: {target_time.strftime('%Y-%m-%d %H:%M UTC')}")
     print(f"{'=' * 60}")
 
-    # --- Radar files ---
-    kbox_file = find_nearest_radar_file(args.kbox_dir, 'KBOX', target_time, args.radar_tolerance)
-    kokx_file = find_nearest_radar_file(args.kokx_dir, 'KOKX', target_time, args.radar_tolerance)
-    if tdwr:
-        tbos_file = find_nearest_radar_file(args.tbos_dir, 'TBOS', target_time, args.radar_tolerance)
-    print(f"KBOX: {kbox_file}")
-    print(f"KOKX: {kokx_file}")
-    if tdwr:
-        print(f"TBOS: {tbos_file}")
+    # --- Radar files and dealiasing choice, for each requested radar ---
+    available = {}      # radar -> (file, dealias method), in --radars order
+    unavailable = []
+    for r in args.radars:
+        try:
+            f = find_nearest_radar_file(args.radar_dirs[r], r, target_time, args.radar_tolerance)
+            available[r] = (f, choose_dealiasing(args, f))
+            print(f"{r}: {f}")
+        except (FileNotFoundError, SkipTimeStep) as e:
+            unavailable.append(f"{r}: {e}")
+    if len(available) < args.min_radars:
+        raise SkipTimeStep(
+            f"only {len(available)}/{len(args.radars)} radars usable (need {args.min_radars}): "
+            + "; ".join(unavailable))
+    if unavailable:
+        print(f"Continuing without: {'; '.join(unavailable)}")
+    radars = list(available)
 
-    print("Loading and gridding KBOX")
-    ds_kbos = pyart.io.read(kbox_file)
-    origin_latitude = ds_kbos.latitude["data"][0]
-    origin_longitude = ds_kbos.longitude["data"][0]
-    origin_altitude = ds_kbos.altitude["data"][0]
-    grid_kbox = make_grid(ds_kbos, origin_latitude, origin_longitude, origin_altitude,
-                          grid_z_range, grid_y_range, grid_x_range, grid_spec)
+    # --- Grid origin ---
+    origin = config['origin']
+    if origin is None and args.radars[0] not in available:
+        raise SkipTimeStep(f"grid is centred on {args.radars[0]}, which is not available")
 
-    print("Loading and gridding KOKX")
-    ds_kokx = pyart.io.read(kokx_file)
-    print(f"  KOKX VCP: {ds_kokx.metadata['vcp_pattern']}")
-    print(f"  KBOX VCP: {ds_kbos.metadata['vcp_pattern']}")
-    grid_kokx = make_grid(ds_kokx, origin_latitude, origin_longitude, origin_altitude,
-                          grid_z_range, grid_y_range, grid_x_range, grid_spec)
-
-    if tdwr:
-        print("Loading and gridding KOKX")
-        ds_tbos = pyart.io.read(tbos_file)
-        grid_tbos = make_grid(ds_tbos, origin_latitude, origin_longitude, origin_altitude,
-                          grid_z_range, grid_y_range, grid_x_range, grid_spec)
-
-    # --- Convert to pydda grids ---
+    # --- Load, grid and convert each radar ---
+    grids = []
+    for r in radars:
+        print(f"Loading and gridding {r}")
+        ds = pyart.io.read(available[r][0])
+        if origin is None:   # centre on the first requested radar
+            origin = (ds.latitude["data"][0], ds.longitude["data"][0], ds.altitude["data"][0])
+        print(f"  {r} VCP: {ds.metadata.get('vcp_pattern')}")
+        g = make_grid(ds, origin[0], origin[1], origin[2],
+                      config['z_range'], config['y_range'], config['x_range'], grid_spec)
+        grids.append(g)
     print("Initializing retrieval")
-    grid_kbox = pydda.io.read_from_pyart_grid(grid_kbox)
-    grid_kokx = pydda.io.read_from_pyart_grid(grid_kokx)
-    if tdwr:
-        grid_tbos = pydda.io.read_from_pyart_grid(grid_tbos)
+    grids = [pydda.io.read_from_pyart_grid(g) for g in grids]
 
     # --- Which dealiasing algorithm for each radar ---
     # pydda takes one vel_name for all grids, so with a dealias CSV each grid gets a
@@ -205,61 +263,22 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
     # on region-based).
     dealias_methods = {}
     if args.dealias_table is not None:
-        dealias_methods["KBOX"] = select_dealiasing(args, grid_kbox, kbox_file)
-        dealias_methods["KOKX"] = select_dealiasing(args, grid_kokx, kokx_file)
-        if tdwr:
-            dealias_methods["TBOS"] = select_dealiasing(args, grid_tbos, tbos_file)
+        for r, g in zip(radars, grids):
+            dealias_methods[r] = available[r][1]
+            g["corrected_velocity"] = g[METHOD_FIELDS[dealias_methods[r]]]
         weight_field = vel_name = "corrected_velocity"
     else:
         weight_field = "corrected_velocity_unravel"
         vel_name = "corrected_velocity_region_based"
 
-    # --- BCA observation weights --- (Base on 2 nexrads, even if we have TDWR)
-    bca0 = pydda.retrieval.get_bca(grid_kbox, grid_kokx)
-    bca0 = np.tile(bca0, (grid_kbox.sizes["z"], 1, 1))
-    bca = 30
-    in_lobes = np.logical_and(bca0 >= np.deg2rad(bca), bca0 <= np.deg2rad(180 - bca))
-    both_covered = np.logical_and(
-        in_lobes,
-        np.logical_and(
-            np.isfinite(grid_kbox[weight_field].values).squeeze(),
-            np.isfinite(grid_kokx[weight_field].values).squeeze()))
-
-    weights_kbox = np.isfinite(
-            grid_kbox[weight_field].values).squeeze().astype(float)
-    weights_kokx = np.isfinite(
-            grid_kokx[weight_field].values).squeeze().astype(float)
-    if tdwr:
-        weights_tbos = np.isfinite(
-            grid_tbos[weight_field].values).squeeze().astype(float)
-        weights_tbos += both_covered.astype(float)
-        weights_tbos = weights_tbos / weights_tbos.max()
-        weights_tbos[~np.isfinite(weights_tbos)] = 0
-
-    weights_kbox += both_covered.astype(float)
-    weights_kokx += both_covered.astype(float)
-    weights_kbox = weights_kbox / weights_kbox.max()
-    weights_kokx = weights_kokx / weights_kokx.max()
-    weights_kbox[~np.isfinite(weights_kbox)] = 0
-    weights_kokx[~np.isfinite(weights_kokx)] = 0
-    
-    
-    # No radar data from baseline
-    weights_kbox[bca0 > np.deg2rad(180 - bca)] = 0
-    weights_kokx[bca0 > np.deg2rad(180 - bca)] = 0
-    if tdwr:
-        weights_tbos[bca0 > np.deg2rad(180 - bca)] = 0
-    
-    # Lower importance of winds in the purple haze ring (130–150 km)
-    dist_kbox = np.sqrt(grid_kbox.point_x ** 2 + grid_kbox.point_y ** 2)
-    phaze_kbox = np.logical_and(dist_kbox > args.phaze_min, dist_kbox < args.phaze_max)
-    weights_kbox[phaze_kbox] /= args.phaze_factor
+    # --- Observation weights ---
+    weights = build_weights(grids, radars, weight_field, pydda.retrieval.get_bca, args)
 
     # --- Sounding and IEM observations ---
     u_wind = v_wind = z = None
     if not args.no_sounding:
         print("Loading sounding")
-        sounding_file = find_sounding_file(args.sounding_dir, target_time)
+        sounding_file = find_sounding_file(args.sounding_dir, target_time, args.sounding_prefix)
         print(f"  Sounding: {sounding_file}")
         sounding = pd.read_csv(sounding_file)
         u_wind = sounding["SPED"] * -np.sin(np.deg2rad(sounding["DRCT"]))
@@ -273,7 +292,7 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
         time_str_cache = target_time.strftime('%Y%m%d_%H%M')
         iem_cache_file = f'iem_obs_{time_str_cache}.pkl'
         if not os.path.exists(iem_cache_file):
-            iem_obs = pydda.constraints.get_iem_obs(grid_kbox)
+            iem_obs = pydda.constraints.get_iem_obs(grids[0])
             with open(iem_cache_file, 'wb') as p:
                 pickle.dump(iem_obs, p)
         else:
@@ -292,29 +311,21 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
     H = Herbie(hrrr_run_time.strftime('%Y-%m-%d %H:%M'), model="hrrr", product="prs", fxx=args.fxx)
     H.download()
       
-    grid_kbox = pydda.constraints.add_hrrr_constraint_to_grid(grid_kbox, H.grib)
-    grid_kbox = rotate_hrrr_winds_to_earth_relative(grid_kbox)
-    u_mean = grid_kbox["U_hrrr"].mean(dim=("y", "x"))   # -> (time, z)
-    v_mean = grid_kbox["V_hrrr"].mean(dim=("y", "x"))
+    grids[0] = pydda.constraints.add_hrrr_constraint_to_grid(grids[0], H.grib)
+    grids[0] = rotate_hrrr_winds_to_earth_relative(grids[0])
+    u_mean = grids[0]["U_hrrr"].mean(dim=("y", "x"))   # -> (time, z)
+    v_mean = grids[0]["V_hrrr"].mean(dim=("y", "x"))
 
-    grid_kbox["u"] = u_mean.broadcast_like(grid_kbox["U_hrrr"]).copy()
-    grid_kbox["v"] = v_mean.broadcast_like(grid_kbox["V_hrrr"]).copy()
-    grid_kbox["w"] = 0 * v_mean.broadcast_like(grid_kbox["V_hrrr"]).copy()
-    bg_weights = np.where(
-            np.logical_or(weights_kbox > 0, weights_kokx > 0), 0, 1)
+    grids[0]["u"] = u_mean.broadcast_like(grids[0]["U_hrrr"]).copy()
+    grids[0]["v"] = v_mean.broadcast_like(grids[0]["V_hrrr"]).copy()
+    grids[0]["w"] = 0 * v_mean.broadcast_like(grids[0]["V_hrrr"]).copy()
+    bg_weights = np.where(np.any([w > 0 for w in weights], axis=0), 0, 1)
 
     print(f"Running retrieval: Co={args.Co} Cm={args.Cm} Cb={args.Cb} "
-     
-            f"Cx={args.Cx} Cy={args.Cy} Cz={args.Cz} "
+          f"Cx={args.Cx} Cy={args.Cy} Cz={args.Cz} "
           f"tol={args.tolerance} max_iter={args.max_iterations}")
 
     iterations = 0
-    if not tdwr:
-        grids = [grid_kbox, grid_kokx]
-        weights = [weights_kbox, weights_kokx]
-    else:
-        grids = [grid_kbox, grid_kokx, grid_tbos]
-        weights = [weights_kbox, weights_kokx, weights_tbos]
     time_str = grids[0]["time"].dt.strftime('%Y%m%d_%H%M%S').values[0]    
     if os.path.exists(os.path.join(args.output_dir, f"grid_{time_str}_0.nc")):
         return
@@ -353,6 +364,8 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
         "kernel_size": args.kernel_size,
         "hrrr_fxx": args.fxx,
         "no_sounding": int(args.no_sounding),
+        "radars": ",".join(radars),
+        "grid_config": args.grid_config,
     }
     for radar_name, method in dealias_methods.items():
         retrieval_attrs[f"dealias_method_{radar_name}"] = method
@@ -367,8 +380,8 @@ def process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_rang
         print(f"Saved grid: {out_file}")
 
     # --- Quicklook: reflectivity background ---
-    plot_levels = [1, 2, 5]
-    level_labels = ['0.5 km', '1 km', '3 km']
+    plot_levels = list(config['plot_levels'])
+    level_labels = list(config['plot_labels'])
 
     fig, axes = plt.subplots(1, 3, figsize=(18, 6))
     for ax, level, label in zip(axes, plot_levels, level_labels):
@@ -423,13 +436,34 @@ if __name__ == "__main__":
                         help='HRRR forecast hour (default: 2). '
                              'Run hour = retrieval hour - fxx hours.')
 
+    # Radars and grid
+    parser.add_argument('--radars', nargs='+', default=['KBOX', 'KOKX'], metavar='RADAR',
+                        help='Radars to include in the retrieval (default: KBOX KOKX). '
+                             'The first one is the grid centre for --grid_config wfip3 and '
+                             'the one HRRR/IEM backgrounds are set up on. '
+                             'e.g. --radars KVNX KICT KINX KTLX')
+    parser.add_argument('--min_radars', type=int, default=None,
+                        help='Minimum radars that must have a usable scan for a time step to run '
+                             '(default: all of --radars; lower it to run with the radars available)')
+    parser.add_argument('--grid_config', choices=sorted(GRID_CONFIGS), default='wfip3',
+                        help='Grid preset (default: wfip3 = 500 km, 1 km / 500 m, 0-10 km, relative to '
+                             'the first radar; sgp_c1 = 300 km, 1 km / 250 m, 0-15 km, centred on the '
+                             'ARM SGP C1 site)')
+
     # Data paths
-    parser.add_argument('--kbox_dir', type=str, default=kbox_dir_default,
-                        help=f'Directory of KBOX radar files (default: {kbox_dir_default})')
-    parser.add_argument('--kokx_dir', type=str, default=kokx_dir_default,
-                        help=f'Directory of KOKX radar files (default: {kokx_dir_default})')
+    parser.add_argument('--radar_dir_template', type=str, default=radar_dir_template_default,
+                        help='Radar file directory, with {radar} replaced by the radar id '
+                             f'(default: {radar_dir_template_default})')
+    parser.add_argument('--radar_dir', action='append', default=[], metavar='RADAR=DIR',
+                        help='Directory for one radar, overriding the template; repeatable')
+    parser.add_argument('--kbox_dir', type=str, default=None,
+                        help='Deprecated, same as --radar_dir KBOX=DIR')
+    parser.add_argument('--kokx_dir', type=str, default=None,
+                        help='Deprecated, same as --radar_dir KOKX=DIR')
     parser.add_argument('--sounding_dir', type=str, default=sounding_dir_default,
                         help=f'Directory of sounding CSV files (default: {sounding_dir_default})')
+    parser.add_argument('--sounding_prefix', type=str, default='okx_sounding',
+                        help='Sounding files are <prefix>_YYYYMMDD*.csv (default: okx_sounding)')
     parser.add_argument('--radar_tolerance', type=int, default=15,
                         help='Max minutes between target time and radar file timestamp (default: 15)')
     parser.add_argument('--no_sounding', action='store_true',
@@ -464,6 +498,8 @@ if __name__ == "__main__":
                         help='Inner range of purple haze suppression (m, default: 130000)')
     parser.add_argument('--phaze_max', type=float, default=150000,
                         help='Outer range of purple haze suppression (m, default: 150000)')
+    parser.add_argument('--phaze_radars', nargs='*', default=['KBOX'],
+                        help='Radars whose purple haze ring is down-weighted (default: KBOX)')
     parser.add_argument('--phaze_factor', type=float, default=2,
                         help='Purple haze weight suppression factor (default: 2)')
     parser.add_argument('--melting', type=float, default=500.,
@@ -480,7 +516,7 @@ if __name__ == "__main__":
 
     # TDWR
     parser.add_argument('--tdwr', action="store_true",
-            help="Set to enable TBOS in retrieval")
+            help="Shortcut for adding TBOS to --radars")
     # Output
     parser.add_argument('--output_dir', type=str, default=grid_out_path,
                         help=f'Output directory for retrieved grids (default: {grid_out_path})')
@@ -488,6 +524,24 @@ if __name__ == "__main__":
                         help=f'Output directory for quicklook plots (default: {quicklook_out_path})')
 
     args = parser.parse_args()
+    if args.tdwr and 'TBOS' not in args.radars:
+        args.radars.append('TBOS')
+    args.radars = [r.upper() for r in args.radars]
+    if len(set(args.radars)) != len(args.radars):
+        parser.error(f"--radars has duplicates: {args.radars}")
+    args.radar_dirs = {r: args.radar_dir_template.format(radar=r) for r in args.radars}
+    for k, v in (('KBOX', args.kbox_dir), ('KOKX', args.kokx_dir)):
+        if v:
+            args.radar_dirs[k] = v
+    for item in args.radar_dir:
+        if '=' not in item:
+            parser.error(f"--radar_dir expects RADAR=DIR, got {item!r}")
+        k, v = item.split('=', 1)
+        args.radar_dirs[k.upper()] = v
+    if args.min_radars is None:
+        args.min_radars = len(args.radars)
+    if not 1 <= args.min_radars <= len(args.radars):
+        parser.error("--min_radars must be between 1 and the number of --radars")
     args.dealias_table = (DealiasTable(args.dealias_csv, missing=args.dealias_missing)
                           if args.dealias_csv else None)
 
@@ -507,23 +561,22 @@ if __name__ == "__main__":
           f"(every {args.time_step} min, HRRR fxx={args.fxx})")
 
     # Grid geometry (constant across all time steps)
-    grid_z_range = (0., 10000)
-    grid_x_range = (-300000., 200000.)
-    grid_y_range = (-300000., 200000.)
-    grid_resolution_h = 1000.
-    grid_resolution_v = 500.
+    config = GRID_CONFIGS[args.grid_config]
     grid_spec = (
-        calculate_grid_points(grid_z_range, grid_resolution_v),
-        calculate_grid_points(grid_y_range, grid_resolution_h),
-        calculate_grid_points(grid_x_range, grid_resolution_h))
+        calculate_grid_points(config['z_range'], config['res_v']),
+        calculate_grid_points(config['y_range'], config['res_h']),
+        calculate_grid_points(config['x_range'], config['res_h']))
+    print(f"Radars: {', '.join(args.radars)} (need {args.min_radars})")
+    print(f"Grid config '{args.grid_config}': {config['res_h']:.0f} m horizontal, "
+          f"{config['res_v']:.0f} m vertical, origin "
+          f"{config['origin'] if config['origin'] else 'first radar'}")
     print(f"Grid spec (nz, ny, nx): {grid_spec}")
 
     failed = []
     for i, target_time in enumerate(time_steps):
         print(f"\n[{i + 1}/{len(time_steps)}]", end=" ")
         try:
-            process_time_step(target_time, args, grid_z_range, grid_y_range, grid_x_range, grid_spec,
-                    args.tdwr)
+            process_time_step(target_time, args, config, grid_spec)
         except (FileNotFoundError, SkipTimeStep) as e:
             print(f"SKIP — {e}")
             failed.append((target_time, str(e)))
